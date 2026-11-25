@@ -616,10 +616,38 @@ void wivrn_session::operator()(const from_headset::tracking & tracking)
 			uinput_handler->destroy_gamepad();
 	}
 
-	auto left = (roles.left == -1 || roles.left == left_controller_index || roles.left == left_hand_interaction_index) ? get_name(tracking.interaction_profiles[0]) : XRT_DEVICE_INVALID;
-	auto right = (roles.right == -1 || roles.right == right_controller_index || roles.right == right_hand_interaction_index) ? get_name(tracking.interaction_profiles[1]) : XRT_DEVICE_INVALID;
+	const bool owns_left = roles.left == -1 || roles.left == left_controller_index || roles.left == left_hand_interaction_index;
+	const bool owns_right = roles.right == -1 || roles.right == right_controller_index || roles.right == right_hand_interaction_index;
+
+	auto left = owns_left ? get_name(tracking.interaction_profiles[0]) : XRT_DEVICE_INVALID;
+	auto right = owns_right ? get_name(tracking.interaction_profiles[1]) : XRT_DEVICE_INVALID;
+
+	// A controller that is momentarily untracked makes the runtime report no
+	// active interaction profile. Keep the previous profile for a grace period
+	// so the device does not vanish from the app (which makes the game's hands
+	// flicker); drop it only if the loss persists.
+	const XrTime now = os_monotonic_get_ns();
+	auto hold_profile = [now](XrTime & invalid_since, xrt_device_name reported, xrt_device_name previous) {
+		if (reported != XRT_DEVICE_INVALID)
+		{
+			invalid_since = 0;
+			return reported;
+		}
+		if (invalid_since == 0)
+			invalid_since = now;
+		if (now - invalid_since < interaction_profile_grace_ns and previous != XRT_DEVICE_INVALID)
+			return previous;
+		return XRT_DEVICE_INVALID;
+	};
+	if (owns_left)
+		left = hold_profile(left_profile_invalid_since, left, roles.left_profile);
+	if (owns_right)
+		right = hold_profile(right_profile_invalid_since, right, roles.right_profile);
+
 	if (left != roles.left_profile or right != roles.right_profile)
 	{
+		const bool left_changed = left != roles.left_profile;
+		const bool right_changed = right != roles.right_profile;
 		U_LOG_I("Updating interaction profiles: from \n"
 		        "\t%s (left)  to %s\n"
 		        "\t%s (right) to %s\n",
@@ -632,38 +660,46 @@ void wivrn_session::operator()(const from_headset::tracking & tracking)
 		// don't change role when hand from other driver is used
 		if (roles.left == -1 || roles.left == left_hand_interaction_index || roles.left == left_controller_index)
 		{
-			if (left == XRT_DEVICE_EXT_HAND_INTERACTION)
+			// Only reset the history of the hand that actually changed:
+			// resetting it because the other hand changed costs a frame of pose.
+			if (left_changed)
 			{
-				left_hand_interaction.reset_history();
-				roles.left = left_hand_interaction_index;
-			}
-			else if (left != XRT_DEVICE_INVALID)
-			{
-				left_controller.reset_history();
-				roles.left = left_controller_index;
-			}
-			else
-			{
-				roles.left = -1;
+				if (left == XRT_DEVICE_EXT_HAND_INTERACTION)
+				{
+					left_hand_interaction.reset_history();
+					roles.left = left_hand_interaction_index;
+				}
+				else if (left != XRT_DEVICE_INVALID)
+				{
+					left_controller.reset_history();
+					roles.left = left_controller_index;
+				}
+				else
+				{
+					roles.left = -1;
+				}
 			}
 		}
 		roles.left_profile = left;
 
 		if (roles.right == -1 || roles.right == right_hand_interaction_index || roles.right == right_controller_index)
 		{
-			if (right == XRT_DEVICE_EXT_HAND_INTERACTION)
+			if (right_changed)
 			{
-				right_hand_interaction.reset_history();
-				roles.right = right_hand_interaction_index;
-			}
-			else if (right != XRT_DEVICE_INVALID)
-			{
-				right_controller.reset_history();
-				roles.right = right_controller_index;
-			}
-			else
-			{
-				roles.right = -1;
+				if (right == XRT_DEVICE_EXT_HAND_INTERACTION)
+				{
+					right_hand_interaction.reset_history();
+					roles.right = right_hand_interaction_index;
+				}
+				else if (right != XRT_DEVICE_INVALID)
+				{
+					right_controller.reset_history();
+					roles.right = right_controller_index;
+				}
+				else
+				{
+					roles.right = -1;
+				}
 			}
 		}
 		roles.right_profile = right;

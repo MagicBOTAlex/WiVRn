@@ -86,6 +86,15 @@ class wivrn_session : public xrt_system_devices
 	        .gamepad = -1,
 	};
 
+	// The runtime reports no interaction profile for a hand while its controller
+	// is not active, e.g. when it loses tracking while resting on a table.
+	// Dropping the role at that instant removes the controller from the app and
+	// the game flickers (hands snap to rest and back). Keep the last profile for
+	// a grace period instead, and only drop the role if the loss persists.
+	static constexpr XrDuration interaction_profile_grace_ns = 5'000'000'000;
+	XrTime left_profile_invalid_since = 0;
+	XrTime right_profile_invalid_since = 0;
+
 	tracking_control control;
 
 	wivrn_hmd hmd;
