@@ -64,7 +64,6 @@ constexpr uint8_t HEADER_ERR = 0x40;
 // bulk URB can contain several payloads and must be large enough to hold one.
 constexpr int VS_NUM_TRANSFERS = 12;
 constexpr int VS_PACKETS_PER_TRANSFER = 32;
-constexpr int VS_BULK_TRANSFER_SIZE = 65536;
 
 // A stream that delivers no frame for this long is considered dead, so the
 // client can restart it (a replugged camera often just goes silent).
@@ -303,7 +302,7 @@ struct capture::impl
 	bool bulk_in_payload = false;
 	bool bulk_eof = false;
 	uint32_t bulk_payload_size = 0;
-	uint32_t max_payload = VS_BULK_TRANSFER_SIZE;
+	uint32_t max_payload = 1024;
 	size_t max_frame_size = 4 * 1024 * 1024;
 
 	// Frames are handed to the consumer from a dedicated thread so that a slow
@@ -865,7 +864,7 @@ std::unique_ptr<capture> capture::start(int fd, int width, int height, int fps, 
 	probe.dwMaxVideoFrameSize = chosen_frame->max_frame_buffer_size;
 	if (probe.dwMaxVideoFrameSize == 0)
 		probe.dwMaxVideoFrameSize = uint32_t(chosen_frame->width) * chosen_frame->height * 2;
-	probe.dwMaxPayloadTransferSize = best.is_iso ? uint32_t(best.max_packet_size * VS_PACKETS_PER_TRANSFER) : VS_BULK_TRANSFER_SIZE;
+	probe.dwMaxPayloadTransferSize = best.is_iso ? uint32_t(best.max_packet_size * VS_PACKETS_PER_TRANSFER) : uint32_t(best.max_packet_size);
 	if (probe_size >= 34)
 		probe.bmFramingInfo = 0x03; // we understand FID and EOF
 
@@ -914,14 +913,17 @@ std::unique_ptr<capture> capture::start(int fd, int width, int height, int fps, 
 	if (control(impl_ptr->devh, SET_CUR, VS_COMMIT_CONTROL, best.interface_number, probe_buffer.data(), probe_size) < 0)
 		throw std::runtime_error("UVC: failed to commit streaming parameters");
 
-	// A device that ignores dwMaxPayloadTransferSize would make a bulk URB end in
-	// the middle of a payload, so trust the negotiated value (with sane bounds).
+	// UVC bulk payloads may not exceed the endpoint's wMaxPacketSize: the device
+	// builds each payload in an endpoint-sized buffer (TinyUSB uses 512 bytes), so
+	// asking for more makes it send whatever follows that buffer in RAM after the
+	// real data. Trust the read-back, but never above the endpoint maximum.
 	if (not best.is_iso)
 	{
-		if (probe.dwMaxPayloadTransferSize >= 512 and probe.dwMaxPayloadTransferSize <= (1u << 20))
-			impl_ptr->max_payload = probe.dwMaxPayloadTransferSize;
-		else
-			impl_ptr->max_payload = VS_BULK_TRANSFER_SIZE;
+		const uint32_t max_bulk_payload = uint32_t(best.max_packet_size);
+		uint32_t payload = probe.dwMaxPayloadTransferSize;
+		if (payload < 1 or payload > max_bulk_payload)
+			payload = max_bulk_payload;
+		impl_ptr->max_payload = payload;
 	}
 
 	if (probe.dwMaxVideoFrameSize >= 1024 and probe.dwMaxVideoFrameSize <= (64u << 20))
@@ -929,19 +931,23 @@ std::unique_ptr<capture> capture::start(int fd, int width, int height, int fps, 
 	else
 		impl_ptr->max_frame_size = size_t(chosen_frame->width) * chosen_frame->height * 2;
 
-	spdlog::info("UVC: negotiated {}x{} interval {} (max frame size {}, payload {})",
+	spdlog::info("UVC: negotiated {}x{} interval {} (max frame size {}, payload {}, endpoint {})",
 	             chosen_frame->width,
 	             chosen_frame->height,
 	             probe.dwFrameInterval,
 	             probe.dwMaxVideoFrameSize,
-	             probe.dwMaxPayloadTransferSize);
+	             best.is_iso ? probe.dwMaxPayloadTransferSize : impl_ptr->max_payload,
+	             best.max_packet_size);
 
 	if (libusb_set_interface_alt_setting(impl_ptr->devh, best.interface_number, best.alt_setting) < 0)
 		throw std::runtime_error("failed to select UVC alternate setting");
 
 	// Start transfers
 	const int packet_size = best.max_packet_size;
-	impl_ptr->transfer_size = best.is_iso ? packet_size * VS_PACKETS_PER_TRANSFER : int(impl_ptr->max_payload);
+	// Bulk: a few payloads per URB keeps the URB overhead down while still
+	// delivering data mid-frame, so a frame does not wait for a large buffer to
+	// fill before it is parsed.
+	impl_ptr->transfer_size = best.is_iso ? packet_size * VS_PACKETS_PER_TRANSFER : int(impl_ptr->max_payload) * 8;
 
 	for (int i = 0; i < VS_NUM_TRANSFERS; i++)
 	{
