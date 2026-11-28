@@ -795,6 +795,79 @@ public:
 				nodes[cam.identity] = std::move(node);
 			}
 		}
+
+		export_assignment();
+	}
+
+	// Expose the identity -> node mapping on the host, so cameras can be routed by
+	// their USB serial instead of by /dev/videoN. A directory of symlinks plus a
+	// tab-separated map is rewritten whenever the set of attached cameras changes:
+	//
+	//   ~/.local/state/wivrn/cameras/<identity> -> /dev/videoN
+	//   ~/.local/state/wivrn/cameras/cameras.map  (identity, node, label)
+	void export_assignment() const
+	{
+		const char * home = getenv("HOME");
+		const char * state = getenv("XDG_STATE_HOME");
+		if (not home and not state)
+			return;
+
+		const std::string base = (state and *state) ? std::string(state) : std::string(home) + "/.local/state";
+		const std::string dir = base + "/wivrn/cameras";
+
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		if (ec)
+		{
+			U_LOG_W("Cannot create %s: %s", dir.c_str(), ec.message().c_str());
+			return;
+		}
+
+		std::set<std::string> names;
+		std::string map = "# identity\tnode\tlabel\n";
+		for (const auto & [identity, node]: nodes)
+		{
+			std::string name = identity;
+			std::replace(name.begin(), name.end(), '/', '_');
+			std::replace(name.begin(), name.end(), ':', '-');
+			if (name.empty())
+				continue;
+
+			const std::string path = "/dev/video" + std::to_string(node->device_index());
+			names.insert(name);
+
+			const std::string link = dir + "/" + name;
+			std::filesystem::remove(link, ec);
+			std::filesystem::create_symlink(path, link, ec);
+			if (ec)
+				U_LOG_W("Cannot create camera symlink %s: %s", link.c_str(), ec.message().c_str());
+
+			map += identity + "\t" + path + "\t" + node->camera_name() + "\n";
+		}
+
+		// Drop symlinks for cameras that are no longer attached.
+		for (const auto & entry: std::filesystem::directory_iterator(dir, ec))
+		{
+			const std::string name = entry.path().filename().string();
+			if (name == "cameras.map" or names.contains(name))
+				continue;
+			if (entry.is_symlink())
+				std::filesystem::remove(entry.path(), ec);
+		}
+
+		const std::string tmp = dir + "/cameras.map.tmp";
+		{
+			std::ofstream out(tmp, std::ios::trunc);
+			if (not out)
+			{
+				U_LOG_W("Cannot write %s", tmp.c_str());
+				return;
+			}
+			out << map;
+		}
+		std::filesystem::rename(tmp, dir + "/cameras.map", ec);
+		if (ec)
+			U_LOG_W("Cannot rename %s: %s", tmp.c_str(), ec.message().c_str());
 	}
 
 	bool set_camera_device(const std::string & identity, int device) override
@@ -844,6 +917,7 @@ public:
 		config.devices[identity] = device;
 		save_camera_config(config);
 		U_LOG_I("Camera %s moved to %s", identity.c_str(), path.c_str());
+		export_assignment();
 		return true;
 	}
 
