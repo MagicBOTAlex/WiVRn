@@ -21,6 +21,8 @@
 #include "application.h"
 #include "jni.h"
 
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -163,6 +165,7 @@ struct capture::impl
 {
 	jobject obj = nullptr;
 	int id = 0;
+	std::shared_ptr<std::atomic<int>> live_id;
 	std::string identity;
 	std::unique_ptr<uvc::capture> stream;
 
@@ -227,11 +230,18 @@ bool capture::is_running() const
 
 capture::~capture() = default;
 
+void capture::set_id(int id)
+{
+	if (p and p->live_id)
+		p->live_id->store(id, std::memory_order_relaxed);
+}
+
 std::unique_ptr<capture> capture::start(const info & camera, int width, int height, int fps, callback cb)
 {
 	auto & env = jni::jni_thread::env();
 	auto impl_ptr = std::make_unique<impl>();
 	impl_ptr->id = camera.id;
+	impl_ptr->live_id = std::make_shared<std::atomic<int>>(camera.id);
 	impl_ptr->identity = camera.identity;
 
 	jint fd = -1;
@@ -261,9 +271,9 @@ std::unique_ptr<capture> capture::start(const info & camera, int width, int heig
 	        width,
 	        height,
 	        fps,
-	        [id = camera.id, counter = uint64_t(0), cb = std::move(cb)](uvc::frame && f) mutable {
+	        [id = impl_ptr->live_id, counter = uint64_t(0), cb = std::move(cb)](uvc::frame && f) mutable {
 		        frame out{
-		                .camera_id = id,
+		                .camera_id = id->load(std::memory_order_relaxed),
 		                .frame_idx = counter++,
 		                .timestamp_ns = f.timestamp_ns,
 		                // Every MJPEG frame is independently decodable.

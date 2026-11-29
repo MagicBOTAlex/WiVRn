@@ -166,6 +166,7 @@ void scenes::stream::operator()(to_headset::camera_stream_description && desc)
 		auto found = existing.find(identity);
 		if (found != existing.end() and found->second and found->second->is_running())
 		{
+			found->second->set_id(cam.id);
 			camera_captures[cam.id] = std::move(found->second);
 			camera_capture_identity[cam.id] = identity;
 			existing.erase(found);

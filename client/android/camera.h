@@ -64,6 +64,12 @@ public:
 
 	bool is_running() const;
 
+	// The server renumbers camera ids when the set of attached cameras changes,
+	// but a running capture keeps sending frames. Update the id it stamps on
+	// them, otherwise the frames of one camera are routed to another camera's
+	// node (two scenes alternating on one node, another node frozen).
+	void set_id(int id);
+
 	capture(const capture &) = delete;
 	capture & operator=(const capture &) = delete;
 	capture(capture &&) = delete;
